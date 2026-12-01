@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 const USERS_FILE: &str = "users.json";
 const COST: u32 = 12;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: u64,
     pub username: String,
@@ -60,11 +60,17 @@ pub fn register(username: &str, password: &str) -> Result<(), String> {
         .checked_add(1)
         .ok_or("ID limit reached")?;
 
+    let role = if users.is_empty() {
+        "Admin"
+    } else {
+        "Operator"
+    };
+
     users.push(User {
         id,
         username: username.to_string(),
         password_hash,
-        role: "Operator".to_string(),
+        role: role.to_string(),
         active: true,
     });
 
@@ -87,4 +93,36 @@ pub fn login(username: &str, password: &str) -> Result<User, String> {
     }
 
     Err("Invalid credentials".into())
+}
+
+pub fn change_role(actor: &User, username: &str, role: &str) -> Result<(), String> {
+    use crate::access_control::{Action, check_access};
+
+    let mut users = load_users()?;
+
+    let current = users
+        .iter()
+        .find(|u| u.id == actor.id)
+        .ok_or("Access denied")?;
+
+    if !check_access(Some(current), Action::ManageUsers, None) {
+        return Err("Access denied".into());
+    }
+
+    if !matches!(role, "Admin" | "Operator" | "Viewer") {
+        return Err("Invalid role".into());
+    }
+
+    let target = users
+        .iter_mut()
+        .find(|u| u.username == username)
+        .ok_or("User not found")?;
+
+    if target.id == actor.id {
+        return Err("Cannot change your own role".into());
+    }
+
+    target.role = role.to_string();
+
+    save_users(&users)
 }
