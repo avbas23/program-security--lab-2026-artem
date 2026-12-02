@@ -13,6 +13,14 @@ mod license;
 #[path = "../audit.rs"]
 mod audit;
 
+#[path = "../blockchain.rs"]
+mod blockchain;
+
+use blockchain::Blockchain;
+use std::{fs, path::Path};
+static CHAIN_LOCK: Mutex<()> = Mutex::new(());
+const CHAIN_FILE: &str = "data/blockchain.json";
+
 use axum::{
     Json, Router,
     extract::{Request, State},
@@ -81,6 +89,8 @@ async fn request_logger(mut request: Request, next: Next) -> Response {
         "/auth/token" => "/auth/token",
         "/whoami" => "/whoami",
         "/api/admin" => "/api/admin",
+        "/api/records" => "/api/records",
+        "/api/chain/verify" => "/api/chain/verify",
         _ => "unknown_route",
     };
 
@@ -364,6 +374,159 @@ async fn admin(State(state): State<AppState>, headers: HeaderMap) -> ApiResponse
     )
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncryptedRecord {
+    version: u32,
+    nonce: String,
+    ciphertext: String,
+}
+
+fn load_chain() -> Result<Blockchain, String> {
+    let bytes = fs::read(CHAIN_FILE).map_err(|e| e.to_string())?;
+    let chain: Blockchain = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if !chain.verify() {
+        return Err("Invalid blockchain".into());
+    }
+    Ok(chain)
+}
+
+fn save_chain(chain: &Blockchain) -> Result<(), String> {
+    fs::create_dir_all("data").map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(chain).map_err(|e| e.to_string())?;
+    fs::write("data/blockchain.tmp", bytes).map_err(|e| e.to_string())?;
+    fs::rename("data/blockchain.tmp", CHAIN_FILE).map_err(|e| e.to_string())
+}
+
+fn chain_error() -> ApiResponse {
+    audit::log(
+        "ERROR",
+        "chain_error",
+        "system",
+        "blockchain",
+        "verification_or_storage_failed",
+    );
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({"error":"Blockchain unavailable or invalid"})),
+    )
+}
+
+fn forbidden() -> ApiResponse {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"error":"Access denied"})),
+    )
+}
+
+async fn create_record(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(data): Json<EncryptedRecord>,
+) -> ApiResponse {
+    let Some(user) = authenticate(&state, &headers) else {
+        return unauthorized();
+    };
+    if !matches!(user.role.as_str(), "Admin" | "Operator") {
+        return forbidden();
+    }
+    if data.version != 1
+        || data.nonce.len() != 24
+        || hex::decode(&data.nonce).is_err()
+        || data.ciphertext.len() < 32
+        || data.ciphertext.len() > 131072
+        || hex::decode(&data.ciphertext).is_err()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"Invalid encrypted payload"})),
+        );
+    }
+    let Ok(_guard) = CHAIN_LOCK.lock() else {
+        return chain_error();
+    };
+    let Ok(mut chain) = load_chain() else {
+        return chain_error();
+    };
+    let record = json!({"owner_id":user.id,"version":data.version,"nonce":data.nonce,"ciphertext":data.ciphertext});
+    let Ok(block) = chain.add(record.to_string()) else {
+        return chain_error();
+    };
+    if save_chain(&chain).is_err() {
+        return chain_error();
+    }
+    audit::log(
+        "INFO",
+        "encrypted_record_created",
+        &user.username,
+        &format!("request_id={}", get_request_id(&headers)),
+        "success",
+    );
+    (
+        StatusCode::CREATED,
+        Json(json!({"index":block.index,"hash":block.hash})),
+    )
+}
+
+async fn list_records(State(state): State<AppState>, headers: HeaderMap) -> ApiResponse {
+    let Some(user) = authenticate(&state, &headers) else {
+        return unauthorized();
+    };
+    if !matches!(user.role.as_str(), "Admin" | "Operator" | "Viewer") {
+        return forbidden();
+    }
+    let Ok(_guard) = CHAIN_LOCK.lock() else {
+        return chain_error();
+    };
+    let Ok(chain) = load_chain() else {
+        return chain_error();
+    };
+    let mut records = Vec::new();
+    for block in chain.blocks.iter().skip(1) {
+        let Ok(mut record) = serde_json::from_str::<Value>(&block.data) else {
+            return chain_error();
+        };
+        if record["owner_id"].as_u64() == Some(user.id) {
+            record["index"] = json!(block.index);
+            records.push(record);
+        }
+    }
+    (StatusCode::OK, Json(json!({"records":records})))
+}
+
+async fn verify_chain(State(state): State<AppState>, headers: HeaderMap) -> ApiResponse {
+    let Some(user) = authenticate(&state, &headers) else {
+        return unauthorized();
+    };
+    if !access_control::check_access(Some(&user), access_control::Action::ManageUsers, None) {
+        return forbidden();
+    }
+    let Ok(_guard) = CHAIN_LOCK.lock() else {
+        return chain_error();
+    };
+    match load_chain() {
+        Ok(chain) => (
+            StatusCode::OK,
+            Json(
+                json!({"valid":true,"blocks":chain.blocks.len(),"head":chain.blocks.last().map(|b| &b.hash)}),
+            ),
+        ),
+        Err(_) => {
+            audit::log(
+                "WARNING",
+                "chain_verification_failed",
+                &user.username,
+                "verify_chain",
+                "invalid_or_unreadable",
+            );
+            (
+                StatusCode::CONFLICT,
+                Json(json!({"valid":false,"error":"Invalid or unreadable blockchain"})),
+            )
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     audit::log(
@@ -418,6 +581,15 @@ async fn main() {
         return;
     }
 
+    if !Path::new(CHAIN_FILE).exists() {
+        if save_chain(&Blockchain::new()).is_err() {
+            println!("Blockchain initialization failed");
+            return;
+        }
+    }
+    if load_chain().is_err() {
+        eprintln!("WARNING: Blockchain invalid or unreadable");
+    }
     let state = AppState::default();
 
     let app = Router::new()
@@ -425,6 +597,8 @@ async fn main() {
         .route("/auth/token", post(login))
         .route("/whoami", get(whoami))
         .route("/api/admin", get(admin))
+        .route("/api/records", get(list_records).post(create_record))
+        .route("/api/chain/verify", get(verify_chain))
         .layer(middleware::from_fn(request_logger))
         .with_state(state);
 
@@ -449,6 +623,7 @@ async fn main() {
     println!("SecureVault REST API");
     println!("http://127.0.0.1:3000");
     println!("Security logging enabled");
+    println!("E2EE storage and blockchain enabled");
 
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
