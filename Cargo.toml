@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aes-gcm = "0.10"
 bcrypt = "0.19.3"
 rpassword = "7.5.5"
 serde = { version = "1.0.229", features = ["derive"] }

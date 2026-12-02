@@ -1,5 +1,6 @@
 mod access_control;
 mod auth;
+mod crypto;
 
 use access_control::{Action, check_access};
 use std::io::{self, Write};
@@ -9,7 +10,7 @@ use std::time::Duration;
 struct Record {
     id: u64,
     owner_id: u64,
-    content: String,
+    encrypted_content: Vec<u8>,
 }
 
 fn input(prompt: &str) -> String {
@@ -18,14 +19,18 @@ fn input(prompt: &str) -> String {
 
     let mut value = String::new();
     io::stdin().read_line(&mut value).expect("Input error");
+
     value.trim().to_string()
 }
 
 fn main() {
+    let key = crypto::generate_key();
     let mut current_user: Option<auth::User> = None;
     let mut failed_attempts = 0;
     let mut records: Vec<Record> = Vec::new();
     let mut next_id = 1;
+
+    println!("AES-256-GCM initialized");
 
     loop {
         if let Some(user) = &current_user {
@@ -46,15 +51,18 @@ fn main() {
 
         println!("1. Register");
         println!("2. Login");
-        println!("3. Create record");
+        println!("3. Create encrypted record");
         println!("4. Read record");
         println!("5. Update record");
         println!("6. Delete record");
         println!("7. Change user role");
         println!("8. Logout");
+        println!("9. Show encrypted record");
         println!("0. Exit");
 
-        match input("Select: ").as_str() {
+        let choice = input("Select: ");
+
+        match choice.as_str() {
             "1" => {
                 if current_user.is_some() {
                     println!("Logout first");
@@ -87,6 +95,7 @@ fn main() {
                         failed_attempts = 0;
                         println!("Login successful");
                     }
+
                     Err(_) => {
                         failed_attempts += 1;
                         println!("Invalid credentials");
@@ -109,32 +118,31 @@ fn main() {
                 if let Some(user) = &current_user {
                     let content = input("Record content: ");
 
-                    records.push(Record {
-                        id: next_id,
-                        owner_id: user.id,
-                        content,
-                    });
+                    match crypto::encrypt(&key, content.as_bytes()) {
+                        Ok(encrypted) => {
+                            records.push(Record {
+                                id: next_id,
+                                owner_id: user.id,
+                                encrypted_content: encrypted,
+                            });
 
-                    println!("Record created. ID: {}", next_id);
-                    next_id += 1;
+                            println!("Encryption successful");
+                            println!("Record ID: {}", next_id);
+
+                            next_id += 1;
+                        }
+
+                        Err(e) => println!("Error: {}", e),
+                    }
                 }
             }
 
-            "4" | "5" | "6" => {
-                // Handled below through a separate menu choice.
-                println!("Select operation:");
-                println!("1. Read");
-                println!("2. Update");
-                println!("3. Delete");
-
-                let action = match input("Operation: ").as_str() {
-                    "1" => Action::Read,
-                    "2" => Action::Update,
-                    "3" => Action::Delete,
-                    _ => {
-                        println!("Invalid operation");
-                        continue;
-                    }
+            "4" | "5" | "6" | "9" => {
+                let action = match choice.as_str() {
+                    "4" | "9" => Action::Read,
+                    "5" => Action::Update,
+                    "6" => Action::Delete,
+                    _ => unreachable!(),
                 };
 
                 let id = match input("Record ID: ").parse::<u64>() {
@@ -155,19 +163,48 @@ fn main() {
                     continue;
                 }
 
-                match action {
-                    Action::Read => {
-                        println!("Access granted");
-                        println!("Content: {}", records[index].content);
+                match choice.as_str() {
+                    "4" => match crypto::decrypt(&key, &records[index].encrypted_content) {
+                        Ok(data) => {
+                            println!("Authentication successful");
+                            println!("Decryption successful");
+                            println!("Content: {}", String::from_utf8_lossy(&data));
+                        }
+
+                        Err(e) => println!("Error: {}", e),
+                    },
+
+                    "5" => {
+                        let content = input("New content: ");
+
+                        match crypto::encrypt(&key, content.as_bytes()) {
+                            Ok(encrypted) => {
+                                records[index].encrypted_content = encrypted;
+
+                                println!("Record updated and encrypted");
+                            }
+
+                            Err(e) => println!("Error: {}", e),
+                        }
                     }
-                    Action::Update => {
-                        records[index].content = input("New content: ");
-                        println!("Record updated");
-                    }
-                    Action::Delete => {
+
+                    "6" => {
                         records.remove(index);
                         println!("Record deleted");
                     }
+
+                    "9" => {
+                        let hex: String = records[index]
+                            .encrypted_content
+                            .iter()
+                            .map(|b| format!("{:02x}", b))
+                            .collect::<Vec<_>>()
+                            .join("");
+
+                        println!("Encrypted data (HEX):");
+                        println!("{}", hex);
+                    }
+
                     _ => {}
                 }
             }
