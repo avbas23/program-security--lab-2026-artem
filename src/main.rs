@@ -1,6 +1,7 @@
 mod access_control;
 mod auth;
 mod crypto;
+mod integrity;
 
 use access_control::{Action, check_access};
 use std::io::{self, Write};

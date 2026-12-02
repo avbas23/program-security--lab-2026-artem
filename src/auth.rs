@@ -1,9 +1,11 @@
+use crate::integrity;
 use bcrypt::{hash, verify};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::ErrorKind;
 
 const USERS_FILE: &str = "users.json";
+const HMAC_FILE: &str = "users.hmac";
 const COST: u32 = 12;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,17 +18,43 @@ pub struct User {
 }
 
 pub fn load_users() -> Result<Vec<User>, String> {
-    match fs::read_to_string(USERS_FILE) {
-        Ok(data) => serde_json::from_str(&data).map_err(|e| e.to_string()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e.to_string()),
+    let key = integrity::load_key()?;
+
+    let data = match fs::read(USERS_FILE) {
+        Ok(data) => data,
+
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if fs::exists(HMAC_FILE).map_err(|e| e.to_string())? {
+                return Err("Users file missing".into());
+            }
+
+            return Ok(Vec::new());
+        }
+
+        Err(e) => return Err(e.to_string()),
+    };
+
+    let signature = fs::read_to_string(HMAC_FILE).map_err(|_| "HMAC signature missing")?;
+
+    if !integrity::verify(&key, &data, &signature) {
+        return Err("Users integrity verification failed".into());
     }
+
+    serde_json::from_slice(&data).map_err(|e| e.to_string())
 }
 
 fn save_users(users: &[User]) -> Result<(), String> {
-    let data = serde_json::to_string_pretty(users).map_err(|e| e.to_string())?;
+    let key = integrity::load_key()?;
 
-    fs::write(USERS_FILE, data).map_err(|e| e.to_string())
+    let data = serde_json::to_vec_pretty(users).map_err(|e| e.to_string())?;
+
+    let signature = integrity::sign(&key, &data);
+
+    fs::write(USERS_FILE, &data).map_err(|e| e.to_string())?;
+
+    fs::write(HMAC_FILE, signature).map_err(|e| e.to_string())?;
+
+    Ok(())
 }
 
 pub fn register(username: &str, password: &str) -> Result<(), String> {
