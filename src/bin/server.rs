@@ -10,16 +10,22 @@ mod integrity;
 #[path = "../license.rs"]
 mod license;
 
+#[path = "../audit.rs"]
+mod audit;
+
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Request, State},
     http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::Response,
     routing::{get, post},
 };
 
 use rand::{RngCore, rngs::OsRng};
 use serde::Deserialize;
 use serde_json::{Value, json};
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -35,6 +41,7 @@ struct Session {
 #[derive(Clone, Default)]
 struct AppState {
     sessions: Arc<Mutex<HashMap<String, Session>>>,
+    failed_attempts: Arc<Mutex<HashMap<String, (u32, Instant)>>>,
 }
 
 #[derive(Deserialize)]
@@ -52,6 +59,68 @@ fn unauthorized() -> ApiResponse {
     )
 }
 
+fn request_id() -> String {
+    let mut bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn get_request_id(headers: &HeaderMap) -> &str {
+    headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+}
+
+async fn request_logger(mut request: Request, next: Next) -> Response {
+    let id = request_id();
+    let method = request.method().to_string();
+
+    let path = match request.uri().path() {
+        "/health" => "/health",
+        "/auth/token" => "/auth/token",
+        "/whoami" => "/whoami",
+        "/api/admin" => "/api/admin",
+        _ => "unknown_route",
+    };
+
+    request
+        .headers_mut()
+        .insert("x-request-id", id.parse().unwrap());
+
+    let start = Instant::now();
+
+    let mut response = next.run(request).await;
+
+    let status = response.status();
+
+    let level = if status.is_server_error() {
+        "ERROR"
+    } else if status.is_client_error() {
+        "WARNING"
+    } else {
+        "INFO"
+    };
+
+    audit::log(
+        level,
+        "http_request",
+        "unknown",
+        &format!("{} {} request_id={}", method, path, id),
+        &format!(
+            "status={} duration_ms={}",
+            status.as_u16(),
+            start.elapsed().as_millis()
+        ),
+    );
+
+    response
+        .headers_mut()
+        .insert("x-request-id", id.parse().unwrap());
+
+    response
+}
+
 async fn health() -> Json<Value> {
     Json(json!({
         "service": "SecureVault",
@@ -59,15 +128,86 @@ async fn health() -> Json<Value> {
     }))
 }
 
-async fn login(State(state): State<AppState>, Json(data): Json<LoginRequest>) -> ApiResponse {
+async fn login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(data): Json<LoginRequest>,
+) -> ApiResponse {
+    let id = get_request_id(&headers);
+    let username = data.username.clone();
+
+    if username.is_empty() || username.len() > 64 {
+        audit::log(
+            "WARNING",
+            "login_failed",
+            "unknown",
+            &format!("authentication request_id={}", id),
+            "invalid_username",
+        );
+
+        return unauthorized();
+    }
+
     let user = match tokio::task::spawn_blocking(move || {
         auth::login(&data.username, &data.password)
     })
     .await
     {
         Ok(Ok(user)) => user,
-        _ => return unauthorized(),
+
+        Ok(Err(_)) => {
+            audit::log(
+                "WARNING",
+                "login_failed",
+                &username,
+                &format!("authentication request_id={}", id),
+                "denied",
+            );
+
+            let mut attempts = state.failed_attempts.lock().unwrap();
+
+            let now = Instant::now();
+
+            attempts.retain(|_, (_, time)| now.duration_since(*time) < Duration::from_secs(60));
+
+            if attempts.len() < 10000 || attempts.contains_key(&username) {
+                let entry = attempts.entry(username.clone()).or_insert((0, now));
+
+                entry.0 += 1;
+
+                if entry.0 == 5 {
+                    audit::log(
+                        "WARNING",
+                        "security_alert",
+                        &username,
+                        &format!("authentication request_id={}", id),
+                        "5 failed login attempts within 60 seconds",
+                    );
+
+                    audit::monitor_failed_attempts(entry.0);
+                }
+            }
+
+            return unauthorized();
+        }
+
+        Err(_) => {
+            audit::log(
+                "ERROR",
+                "authentication_error",
+                &username,
+                &format!("authentication request_id={}", id),
+                "internal_error",
+            );
+
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "Internal server error"})),
+            );
+        }
     };
+
+    state.failed_attempts.lock().unwrap().remove(&username);
 
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
@@ -79,9 +219,21 @@ async fn login(State(state): State<AppState>, Json(data): Json<LoginRequest>) ->
         expires: Instant::now() + Duration::from_secs(1800),
     };
 
-    let mut sessions = state.sessions.lock().unwrap();
-    sessions.retain(|_, s| s.expires > Instant::now());
-    sessions.insert(token.clone(), session);
+    {
+        let mut sessions = state.sessions.lock().unwrap();
+
+        sessions.retain(|_, s| s.expires > Instant::now());
+
+        sessions.insert(token.clone(), session);
+    }
+
+    audit::log(
+        "INFO",
+        "login_success",
+        &user.username,
+        &format!("authentication request_id={}", id),
+        "success",
+    );
 
     (
         StatusCode::OK,
@@ -109,37 +261,100 @@ fn authenticate(state: &AppState, headers: &HeaderMap) -> Option<auth::User> {
         return None;
     }
 
-    auth::load_users()
-        .ok()?
+    let users = match auth::load_users() {
+        Ok(users) => users,
+        Err(_) => {
+            audit::log(
+                "ERROR",
+                "integrity_error",
+                &session.user_id.to_string(),
+                &format!("load_users request_id={}", get_request_id(headers)),
+                "verification_or_read_failed",
+            );
+
+            return None;
+        }
+    };
+
+    users
         .into_iter()
         .find(|u| u.id == session.user_id && u.active)
 }
 
 async fn whoami(State(state): State<AppState>, headers: HeaderMap) -> ApiResponse {
+    let id = get_request_id(&headers);
+
     match authenticate(&state, &headers) {
-        Some(user) => (
-            StatusCode::OK,
-            Json(json!({
-                "id": user.id,
-                "username": user.username,
-                "role": user.role
-            })),
-        ),
-        None => unauthorized(),
+        Some(user) => {
+            audit::log(
+                "INFO",
+                "access_granted",
+                &user.username,
+                &format!("whoami request_id={}", id),
+                "success",
+            );
+
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "id": user.id,
+                    "username": user.username,
+                    "role": user.role
+                })),
+            )
+        }
+
+        None => {
+            audit::log(
+                "WARNING",
+                "access_denied",
+                "unknown",
+                &format!("whoami request_id={}", id),
+                "401 Unauthorized",
+            );
+
+            unauthorized()
+        }
     }
 }
 
 async fn admin(State(state): State<AppState>, headers: HeaderMap) -> ApiResponse {
+    let id = get_request_id(&headers);
+
     let Some(user) = authenticate(&state, &headers) else {
+        audit::log(
+            "WARNING",
+            "access_denied",
+            "unknown",
+            &format!("admin request_id={}", id),
+            "401 Unauthorized",
+        );
+
         return unauthorized();
     };
 
     if !access_control::check_access(Some(&user), access_control::Action::ManageUsers, None) {
+        audit::log(
+            "WARNING",
+            "access_denied",
+            &user.username,
+            &format!("admin request_id={}", id),
+            "403 Forbidden",
+        );
+
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"error": "Access denied"})),
         );
     }
+
+    audit::log(
+        "INFO",
+        "admin_access",
+        &user.username,
+        &format!("admin request_id={}", id),
+        "success",
+    );
 
     (
         StatusCode::OK,
@@ -151,6 +366,14 @@ async fn admin(State(state): State<AppState>, headers: HeaderMap) -> ApiResponse
 
 #[tokio::main]
 async fn main() {
+    audit::log(
+        "INFO",
+        "server_start",
+        "system",
+        "initialization",
+        "started",
+    );
+
     match license::verify_license() {
         Ok(lic)
             if lic.allows("authentication")
@@ -158,14 +381,39 @@ async fn main() {
                 && lic.allows("role_management") =>
         {
             println!("License verified");
+
+            audit::log(
+                "INFO",
+                "license_verification",
+                "system",
+                "RSA-PSS",
+                "success",
+            );
         }
+
         _ => {
+            audit::log(
+                "CRITICAL",
+                "license_verification",
+                "system",
+                "RSA-PSS",
+                "failed",
+            );
+
             println!("License validation failed");
             return;
         }
     }
 
     if auth::load_users().is_err() {
+        audit::log(
+            "CRITICAL",
+            "integrity_error",
+            "system",
+            "load_users",
+            "verification_or_read_failed",
+        );
+
         println!("User integrity verification failed");
         return;
     }
@@ -177,14 +425,42 @@ async fn main() {
         .route("/auth/token", post(login))
         .route("/whoami", get(whoami))
         .route("/api/admin", get(admin))
+        .layer(middleware::from_fn(request_logger))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000")
-        .await
-        .unwrap();
+    let listener = match tokio::net::TcpListener::bind("127.0.0.1:3000").await {
+        Ok(listener) => listener,
+
+        Err(_) => {
+            audit::log("CRITICAL", "server_error", "system", "bind", "failed");
+
+            return;
+        }
+    };
+
+    audit::log(
+        "INFO",
+        "server_ready",
+        "system",
+        "127.0.0.1:3000",
+        "success",
+    );
 
     println!("SecureVault REST API");
     println!("http://127.0.0.1:3000");
+    println!("Security logging enabled");
 
-    axum::serve(listener, app).await.unwrap();
+    let result = axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+
+    audit::log(
+        if result.is_ok() { "INFO" } else { "ERROR" },
+        "server_stop",
+        "system",
+        "shutdown",
+        if result.is_ok() { "success" } else { "failed" },
+    );
 }
