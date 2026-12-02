@@ -1,0 +1,14 @@
+{
+    "product_id": "SecureVault",
+    "license_id": "SV-2026-0001",
+    "owner": "Бас Артьом",
+    "license_type": "Trialware",
+    "issued_at": "2026-12-02",
+    "expires_at": "2027-01-01",
+    "features": [
+        "authentication",
+        "encrypted_records",
+        "integrity_protection",
+        "role_management"
+    ]
+}

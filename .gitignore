@@ -6,3 +6,6 @@
 
 /users.hmac
 /users.json.bak
+
+/scripts/lab8/private.pem
+/scripts/lab8/license_original.json

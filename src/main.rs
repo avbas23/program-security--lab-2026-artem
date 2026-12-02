@@ -2,6 +2,7 @@ mod access_control;
 mod auth;
 mod crypto;
 mod integrity;
+mod license;
 
 use access_control::{Action, check_access};
 use std::io::{self, Write};
@@ -25,6 +26,27 @@ fn input(prompt: &str) -> String {
 }
 
 fn main() {
+    let license = match license::verify_license() {
+        Ok(license) => {
+            println!("License signature verified");
+            println!("License ID: {}", license.license_id);
+            println!("Owner: {}", license.owner);
+            println!("License type: {}", license.license_type);
+            println!("Expires: {}", license.expires_at);
+            license
+        }
+        Err(e) => {
+            println!("License validation failed: {}", e);
+            println!("SecureVault startup blocked");
+            return;
+        }
+    };
+
+    if !license.allows("integrity_protection") {
+        println!("Required integrity protection feature missing");
+        return;
+    }
+
     let key = crypto::generate_key();
     let mut current_user: Option<auth::User> = None;
     let mut failed_attempts = 0;
@@ -34,6 +56,11 @@ fn main() {
     println!("AES-256-GCM initialized");
 
     loop {
+        if let Err(e) = license::verify_license() {
+            println!("License validation failed: {}", e);
+            break;
+        }
+
         if let Some(user) = &current_user {
             current_user = auth::load_users()
                 .ok()
@@ -62,6 +89,20 @@ fn main() {
         println!("0. Exit");
 
         let choice = input("Select: ");
+
+        let required_feature = match choice.as_str() {
+            "1" | "2" => Some("authentication"),
+            "3" | "4" | "5" | "6" | "9" => Some("encrypted_records"),
+            "7" => Some("role_management"),
+            _ => None,
+        };
+
+        if let Some(feature) = required_feature {
+            if !license.allows(feature) {
+                println!("Feature not available in license");
+                continue;
+            }
+        }
 
         match choice.as_str() {
             "1" => {
