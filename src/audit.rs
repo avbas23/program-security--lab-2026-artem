@@ -1,8 +1,10 @@
-use chrono::Utc;
 use serde_json::json;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::sync::Mutex;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use time::macros::format_description;
 
 const LOG_DIR: &str = "logs";
 const LOG_FILE: &str = "logs/security.jsonl";
@@ -23,19 +25,26 @@ fn write_log(level: &str, event: &str, user: &str, action: &str, result: &str) -
 
     fs::create_dir_all(LOG_DIR)?;
 
+    let now = OffsetDateTime::now_utc();
+
     if let Ok(metadata) = fs::metadata(LOG_FILE) {
         if metadata.len() >= MAX_SIZE {
-            let archive = format!(
-                "logs/security_{}.jsonl",
-                Utc::now().format("%Y%m%d_%H%M%S_%f")
+            let format = format_description!(
+                "[year][month][day]_[hour][minute][second]_[subsecond digits:9]"
             );
+
+            let timestamp = now.format(format).map_err(io::Error::other)?;
+
+            let archive = format!("logs/security_{}.jsonl", timestamp);
 
             fs::rename(LOG_FILE, archive)?;
         }
     }
 
+    let timestamp = now.format(&Rfc3339).map_err(io::Error::other)?;
+
     let entry = json!({
-        "timestamp": Utc::now().to_rfc3339(),
+        "timestamp": timestamp,
         "level": level,
         "component": "SecureVault",
         "event": event,

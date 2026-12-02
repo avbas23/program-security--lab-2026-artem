@@ -1,13 +1,11 @@
-use chrono::{NaiveDate, Utc};
-use rsa::RsaPublicKey;
-use rsa::pkcs8::DecodePublicKey;
-use rsa::pss::{Signature, VerifyingKey};
-use rsa::sha2::Sha256;
-use rsa::signature::Verifier;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ring::signature;
 use serde::Deserialize;
 use std::fs;
+use time::macros::format_description;
+use time::{Date, OffsetDateTime};
 
-const PUBLIC_KEY: &str = include_str!("../scripts/lab8/public.pem");
+const PUBLIC_KEY: &str = include_str!("../scripts/lab8/public_pkcs1.pem");
 
 #[derive(Deserialize)]
 pub struct License {
@@ -23,18 +21,23 @@ pub struct License {
 pub fn verify_license() -> Result<License, String> {
     let data = fs::read("scripts/lab8/license.json").map_err(|_| "License file missing")?;
 
-    let signature = fs::read("scripts/lab8/license.sig").map_err(|_| "Signature file missing")?;
+    let signed = fs::read("scripts/lab8/license.sig").map_err(|_| "Signature file missing")?;
 
-    let public_key =
-        RsaPublicKey::from_public_key_pem(PUBLIC_KEY).map_err(|_| "Invalid public key")?;
+    let encoded: String = PUBLIC_KEY
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .map(str::trim)
+        .collect();
 
-    let verifier = VerifyingKey::<Sha256>::new(public_key);
+    let public_key = STANDARD
+        .decode(encoded)
+        .map_err(|_| "Invalid public key encoding")?;
 
-    let signature =
-        Signature::try_from(signature.as_slice()).map_err(|_| "Invalid signature format")?;
+    let verifier =
+        signature::UnparsedPublicKey::new(&signature::RSA_PSS_2048_8192_SHA256, public_key);
 
     verifier
-        .verify(&data, &signature)
+        .verify(&data, &signed)
         .map_err(|_| "License signature verification failed")?;
 
     let license: License = serde_json::from_slice(&data).map_err(|_| "Invalid license format")?;
@@ -47,15 +50,16 @@ pub fn verify_license() -> Result<License, String> {
         return Err("Invalid license type".into());
     }
 
-    let issued = NaiveDate::parse_from_str(&license.issued_at, "%Y-%m-%d")
-        .map_err(|_| "Invalid issue date")?;
+    let format = format_description!("[year]-[month]-[day]");
 
-    let expires = NaiveDate::parse_from_str(&license.expires_at, "%Y-%m-%d")
-        .map_err(|_| "Invalid expiration date")?;
+    let issued = Date::parse(&license.issued_at, format).map_err(|_| "Invalid issue date")?;
 
-    let today = Utc::now().date_naive();
+    let expires =
+        Date::parse(&license.expires_at, format).map_err(|_| "Invalid expiration date")?;
 
-    if (expires - issued).num_days() != 30 {
+    let today = OffsetDateTime::now_utc().date();
+
+    if (expires - issued).whole_days() != 30 {
         return Err("Invalid trial duration".into());
     }
 

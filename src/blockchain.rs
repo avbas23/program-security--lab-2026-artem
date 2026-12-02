@@ -21,7 +21,9 @@ impl Block {
     pub fn new(index: u64, data: String, previous_hash: String) -> Self {
         let mut block = Self {
             index,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .expect("Invalid timestamp"),
             data,
             previous_hash,
             hash: String::new(),
